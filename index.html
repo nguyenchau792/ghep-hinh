@@ -948,14 +948,15 @@
             const h = this.canvas.height;
             const isMobile = w < 640;
 
-            // Dành không gian xung quanh bảng để chứa các mảnh ghép
-            const maxBoardW = isMobile ? w * 0.78 : Math.min(w * 0.52, h * 0.72);
-            const maxBoardH = isMobile ? h * 0.56 : h * 0.74;
+            // Thu nhỏ bàn ghép để luôn có đủ dải trống ở cả bốn phía.
+            // Mỗi dải phải đủ rộng/cao để chứa ít nhất một mảnh hoàn chỉnh.
+            const maxBoardW = isMobile ? w * 0.56 : Math.min(w * 0.46, h * 0.58);
+            const maxBoardH = isMobile ? h * 0.48 : h * 0.58;
             const size = Math.floor(Math.min(maxBoardW, maxBoardH));
 
             this.boardRect = {
                 x: Math.floor((w - size) / 2),
-                y: Math.floor((h - size) / 2) - (isMobile ? 25 : 0),
+                y: Math.floor((h - size) / 2) - (isMobile ? 8 : 0),
                 size: size
             };
             this.pieceSize = size / this.gridSize;
@@ -1207,77 +1208,103 @@
             });
         }
 
-        // Xếp gọn các mảnh chưa khóa vào vùng trống xung quanh bảng ghép
+        // Xếp các nhóm mảnh quanh đủ bốn phía; không cho phép các nhóm chồng lên nhau.
         scatterLoosePieces() {
             const w = this.canvas.width;
             const h = this.canvas.height;
             const b = this.boardRect;
             const pSize = this.pieceSize;
-            const isMobile = w < 640;
+            const gap = Math.max(7, pSize * 0.14);
+            const margin = 8;
+            const step = pSize + gap;
+            const pad = Math.max(5, pSize * 0.10);
 
-            // Gom theo từng groupId chưa locked để không tách rời các mảnh đã nối với nhau
+            // Giữ nguyên cấu trúc của các mảnh đã nối thành nhóm.
             const groupsMap = new Map();
-            this.pieces.forEach(p => {
-                if (!p.locked) {
-                    if (!groupsMap.has(p.groupId)) groupsMap.set(p.groupId, []);
-                    groupsMap.get(p.groupId).push(p);
+            this.pieces.forEach(piece => {
+                if (!piece.locked) {
+                    if (!groupsMap.has(piece.groupId)) groupsMap.set(piece.groupId, []);
+                    groupsMap.get(piece.groupId).push(piece);
                 }
             });
+            const groups = Array.from(groupsMap.values()).map(pieces => {
+                const minX = Math.min(...pieces.map(p => p.x));
+                const minY = Math.min(...pieces.map(p => p.y));
+                const maxX = Math.max(...pieces.map(p => p.x + pSize));
+                const maxY = Math.max(...pieces.map(p => p.y + pSize));
+                return { pieces, minX, minY, width: maxX - minX, height: maxY - minY };
+            }).sort((a, c) => (c.width * c.height) - (a.width * a.height));
+            if (!groups.length) return;
 
-            const groups = Array.from(groupsMap.values());
-            // Xáo trộn ngẫu nhiên thứ tự
-            for (let i = groups.length - 1; i > 0; i--) {
-                const j = Math.floor(Math.random() * (i + 1));
-                [groups[i], groups[j]] = [groups[j], groups[i]];
-            }
+            const board = { left: b.x - pad, top: b.y - pad,
+                right: b.x + b.size + pad, bottom: b.y + b.size + pad };
+            const intersects = (a, c) => a.left < c.right && a.right > c.left &&
+                a.top < c.bottom && a.bottom > c.top;
+            const placed = [];
+            const sideArea = [0, 0, 0, 0];
 
-            groups.forEach((grp, idx) => {
-                // Tính bounding box của nhóm hiện tại
-                let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-                grp.forEach(p => {
-                    minX = Math.min(minX, p.x);
-                    minY = Math.min(minY, p.y);
-                    maxX = Math.max(maxX, p.x + pSize);
-                    maxY = Math.max(maxY, p.y + pSize);
+            // Các vùng đặt mảnh tách biệt: trên, phải, dưới, trái.
+            const zones = [
+                { name: 'top',    left: margin, top: margin, right: w - margin, bottom: board.top - gap },
+                { name: 'right',  left: board.right + gap, top: margin, right: w - margin, bottom: h - margin },
+                { name: 'bottom', left: margin, top: board.bottom + gap, right: w - margin, bottom: h - margin },
+                { name: 'left',   left: margin, top: margin, right: board.left - gap, bottom: h - margin }
+            ];
+
+            const candidatesFor = (group, zone) => {
+                const out = [];
+                if (zone.right - zone.left < group.width || zone.bottom - zone.top < group.height) return out;
+                for (let y = zone.top; y + group.height <= zone.bottom + 0.01; y += step) {
+                    for (let x = zone.left; x + group.width <= zone.right + 0.01; x += step) {
+                        const rect = { left: x - gap / 2, top: y - gap / 2,
+                            right: x + group.width + gap / 2, bottom: y + group.height + gap / 2 };
+                        if (intersects(rect, board) || placed.some(other => intersects(rect, other))) continue;
+                        out.push({ x, y, rect });
+                    }
+                }
+                return out;
+            };
+
+            groups.forEach((group, index) => {
+                // Bắt đầu từ phía ít được sử dụng nhất, luân phiên để tránh dồn về một cạnh.
+                const order = [0, 1, 2, 3].sort((a, c) => {
+                    const diff = sideArea[a] - sideArea[c];
+                    return diff || ((a - (index % 4) + 4) % 4) - ((c - (index % 4) + 4) % 4);
                 });
-                const grpW = maxX - minX;
-                const grpH = maxY - minY;
-
-                let targetX, targetY;
-                if (isMobile) {
-                    // Trên mobile: rải ở vùng phía dưới và phía trên bảng
-                    const zone = idx % 2;
-                    targetX = 12 + Math.random() * Math.max(10, w - grpW - 24);
-                    if (zone === 0 && b.y > grpH + 15) {
-                        targetY = 8 + Math.random() * Math.max(5, b.y - grpH - 12);
-                    } else {
-                        const bottomStart = b.y + b.size + 10;
-                        const availH = Math.max(10, h - bottomStart - grpH - 10);
-                        targetY = bottomStart + Math.random() * availH;
+                let chosen = null;
+                let chosenSide = -1;
+                for (const side of order) {
+                    const options = candidatesFor(group, zones[side]);
+                    if (options.length) {
+                        // Dàn theo chiều dài vùng, ưu tiên vị trí gần đầu vùng để lấp đầy có trật tự.
+                        chosen = options[0];
+                        chosenSide = side;
+                        break;
                     }
-                } else {
-                    // Trên desktop/tablet: chia đều hai bên trái và phải của bảng
-                    const isLeft = idx % 2 === 0;
-                    if (isLeft && b.x > grpW + 20) {
-                        targetX = 16 + Math.random() * Math.max(10, b.x - grpW - 32);
-                    } else {
-                        const rightStart = b.x + b.size + 16;
-                        const availW = Math.max(10, w - rightStart - grpW - 16);
-                        targetX = rightStart + Math.random() * availW;
-                    }
-                    targetY = 16 + Math.random() * Math.max(10, h - grpH - 32);
                 }
 
-                // Đảm bảo không vượt ra khỏi màn hình
-                targetX = Math.max(8, Math.min(w - grpW - 8, targetX));
-                targetY = Math.max(8, Math.min(h - grpH - 8, targetY));
+                // Lưới dự phòng ngoài khung: vẫn kiểm tra va chạm, tuyệt đối không đặt đè lên nhóm khác.
+                if (!chosen) {
+                    const ring = [];
+                    for (let y = margin; y + group.height <= h - margin; y += step) {
+                        for (let x = margin; x + group.width <= w - margin; x += step) {
+                            const rect = { left: x - gap / 2, top: y - gap / 2,
+                                right: x + group.width + gap / 2, bottom: y + group.height + gap / 2 };
+                            if (!intersects(rect, board) && !placed.some(other => intersects(rect, other))) ring.push({ x, y, rect });
+                        }
+                    }
+                    if (ring.length) chosen = ring[0];
+                }
+                if (!chosen) {
+                    // Trường hợp cực hiếm: giữ nguyên vị trí hiện tại thay vì gây chồng lấn.
+                    return;
+                }
 
-                const dx = targetX - minX;
-                const dy = targetY - minY;
-                grp.forEach(p => {
-                    p.x += dx;
-                    p.y += dy;
-                });
+                const dx = chosen.x - group.minX;
+                const dy = chosen.y - group.minY;
+                group.pieces.forEach(piece => { piece.x += dx; piece.y += dy; });
+                placed.push(chosen.rect);
+                if (chosenSide >= 0) sideArea[chosenSide] += group.width * group.height;
             });
         }
 
